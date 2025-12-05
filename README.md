@@ -1,6 +1,9 @@
 # AR-Cube-Demo
 
-A small AR demo that places a virtual 3D cube onto a real checkerboard by estimating the camera's position from a single image.
+A small AR demo that places a virtual 3D cube or any other virtual object onto a real checkerboard by estimating the camera's position from a single image.
+
+![AR-teapot](https://raw.githubusercontent.com/Rik-Mukh/AR-Cube-Demo/refs/heads/main/output/ar-teapot.jpg)
+![AR-cube](https://raw.githubusercontent.com/Rik-Mukh/AR-Cube-Demo/refs/heads/main/output/ar-cube.jpg) 
 
 ## Overview
 
