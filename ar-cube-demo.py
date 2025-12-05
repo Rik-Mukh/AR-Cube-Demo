@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
 """
-AR Cube Demo - Augmented Reality 3D Cube on Checkerboard.
+AR Cube Demo - Augmented Reality 3D Object on Checkerboard.
 
 This script demonstrates core computer vision concepts:
 1. Camera calibration loading (intrinsic parameters)
 2. Pose estimation using PnP (Perspective-n-Point)
 3. 3D-to-2D projection using the camera model
 
-The cube is rendered on top of a detected checkerboard pattern,
-demonstrating how AR systems overlay virtual objects on real scenes.
+A 3D object (default cube or custom OBJ file) is rendered on top of a detected 
+checkerboard pattern, demonstrating how AR systems overlay virtual objects on real scenes.
 
 Usage:
-    # With webcam
+    # With webcam (default cube)
     python ar_cube_demo.py \
         --calibration_file camera_calibration.yaml \
         --input 0 \
         --pattern_size 9x7 \
         --square_size 30.0
     
-    # With image file
+    # With image file and custom OBJ model
     python ar_cube_demo.py \
         --calibration_file camera_calibration.yaml \
         --input test.jpg \
         --pattern_size 9x7 \
-        --square_size 30.0
+        --square_size 30.0 \
+        --obj_file model.obj
 """
 
-from typing import Any
+from typing import Any, Optional, Tuple
 import cv2
 import numpy as np
 import yaml
@@ -42,6 +43,172 @@ from utils import (
     project_points,
     parse_pattern_size,
 )
+
+
+def load_obj_file(filepath: str) -> Tuple[np.ndarray, list]:
+    """
+    Load vertices and faces from an OBJ file.
+    
+    Args:
+        filepath: Path to OBJ file
+    
+    Returns:
+        Tuple (vertices, faces):
+        - vertices: Nx3 numpy array of 3D coordinates
+        - faces: List of faces, each face is a list of vertex indices
+    """
+    vertices = []
+    faces = []
+    
+    try:
+        with open(filepath, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                
+                if line.startswith('v '):  # Vertex
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        vertices.append([
+                            float(parts[1]), 
+                            float(parts[2]), 
+                            float(parts[3])
+                        ])
+                elif line.startswith('f '):  # Face
+                    parts = line.split()[1:]
+                    # OBJ uses 1-indexed, and may have texture/normal indices
+                    # Format: "f v1/vt1/vn1 v2/vt2/vn2 ..." or "f v1 v2 v3"
+                    face = []
+                    for p in parts:
+                        # Take only the vertex index (first number before '/')
+                        vertex_idx = int(p.split('/')[0]) - 1  # Convert to 0-indexed
+                        face.append(vertex_idx)
+                    if len(face) >= 3:  # Only add faces with at least 3 vertices
+                        faces.append(face)
+        
+        if len(vertices) == 0:
+            raise ValueError(f"No vertices found in OBJ file: {filepath}")
+        if len(faces) == 0:
+            raise ValueError(f"No faces found in OBJ file: {filepath}")
+        
+        return np.array(vertices, dtype=np.float32), faces
+        
+    except FileNotFoundError:
+        raise FileNotFoundError(f"OBJ file not found: {filepath}")
+    except Exception as e:
+        raise ValueError(f"Error loading OBJ file {filepath}: {e}")
+
+
+def flip_mesh_axes(vertices: np.ndarray, flip_axes: str) -> np.ndarray:
+    """
+    Flip/reflect mesh vertices along specified axes.
+    
+    The coordinate system used:
+    - X-axis: Points right (along checkerboard width) - Red axis
+    - Y-axis: Points down/forward (along checkerboard height) - Green axis
+    - Z-axis: Points up (out of the board) - Blue axis
+    
+    Flipping behavior:
+    - Flip X: Mirrors left-right (positive X -> negative X)
+    - Flip Y: Mirrors front-back (positive Y -> negative Y)
+    - Flip Z: Flips upside-down (positive Z -> negative Z)
+    
+    Args:
+        vertices: Nx3 array of mesh vertices
+        flip_axes: String specifying which axes to flip (e.g., "x", "xy", "xyz")
+                   Valid characters: 'x', 'y', 'z' (case-insensitive)
+    
+    Returns:
+        Flipped vertices
+    """
+    if not flip_axes:
+        return vertices
+    
+    flipped = vertices.copy()
+    flip_axes_lower = flip_axes.lower()
+    
+    if 'x' in flip_axes_lower:
+        flipped[:, 0] = -flipped[:, 0]  # Flip X axis
+    if 'y' in flip_axes_lower:
+        flipped[:, 1] = -flipped[:, 1]  # Flip Y axis
+    if 'z' in flip_axes_lower:
+        flipped[:, 2] = -flipped[:, 2]  # Flip Z axis
+    
+    return flipped
+
+
+def normalize_and_center_mesh(vertices: np.ndarray, target_size: float) -> np.ndarray:
+    """
+    Normalize mesh to fit within target_size and center it at origin.
+    
+    Args:
+        vertices: Nx3 array of vertices
+        target_size: Target size in mm (e.g., cube_size * square_size)
+    
+    Returns:
+        Normalized and centered vertices
+    """
+    # Center the mesh at origin
+    center = np.mean(vertices, axis=0)
+    centered = vertices - center
+    
+    # Find the maximum extent
+    max_extent = np.max(np.abs(centered))
+    
+    if max_extent > 0:
+        # Scale to fit within target_size
+        scale = target_size / max_extent
+        normalized = centered * scale
+    else:
+        normalized = centered
+    
+    return normalized
+
+
+def draw_mesh(img, K, R, t, vertices, faces, color=(255, 120, 200), draw_edges=True):
+    """
+    Draw a 3D mesh on the image using the estimated pose.
+    
+    Args:
+        img: Image to draw on (modified in place)
+        K: 3x3 camera intrinsic matrix
+        R: 3x3 rotation matrix (from Rodrigues)
+        t: 3x1 translation vector
+        vertices: Nx3 array of mesh vertices
+        faces: List of faces, each face is a list of vertex indices
+        color: BGR color tuple for the mesh
+        draw_edges: Whether to draw edges
+    
+    Returns:
+        Image with mesh drawn
+    """
+    # Project all vertices to 2D
+    points_2d = project_points(K, R, t, vertices)
+    points_2d = points_2d.astype(int)
+    
+    # Draw filled faces
+    for face in faces:
+        if len(face) >= 3:
+            # Get the vertices for this face
+            face_points = np.array([points_2d[i] for i in face if i < len(points_2d)], 
+                                 dtype=np.int32)
+            if len(face_points) >= 3:
+                cv2.fillPoly(img, [face_points], color, cv2.LINE_AA)
+    
+    # Draw edges for definition (slightly darker than fill color)
+    if draw_edges:
+        edge_color = (200, 90, 160)  # Darker shade for edges
+        for face in faces:
+            if len(face) >= 3:
+                face_points = [points_2d[i] for i in face if i < len(points_2d)]
+                # Draw edges of each face
+                for i in range(len(face_points)):
+                    pt1 = tuple(face_points[i])
+                    pt2 = tuple(face_points[(i + 1) % len(face_points)])
+                    cv2.line(img, pt1, pt2, edge_color, 2, cv2.LINE_AA)
+    
+    return img
 
 
 def load_calibration(calibration_file):
@@ -203,14 +370,15 @@ def draw_axes(img, K, R, t, axis_points):
 
 
 def process_frame(frame, K, dist_coeffs, pattern_size, square_size, 
-                  cube_size_squares=2, draw_corners=True, draw_axis=True):
+                  cube_size_squares=2, draw_corners=True, draw_axis=True,
+                  mesh_vertices=None, mesh_faces=None, flip_axes=""):
     """
-    Process a single frame: detect checkerboard, estimate pose, draw cube.
+    Process a single frame: detect checkerboard, estimate pose, draw 3D object.
     
     This is the main AR pipeline:
     1. Detect checkerboard corners (feature detection)
     2. Solve PnP to get camera pose (where is the camera relative to the board?)
-    3. Project 3D cube vertices to 2D (rendering)
+    3. Project 3D object vertices to 2D (rendering)
     
     Args:
         frame: Input image (BGR)
@@ -218,9 +386,12 @@ def process_frame(frame, K, dist_coeffs, pattern_size, square_size,
         dist_coeffs: Distortion coefficients
         pattern_size: Checkerboard inner corners (cols, rows)
         square_size: Physical size of each square
-        cube_size_squares: Size of cube in squares
+        cube_size_squares: Size of cube in squares (used if mesh_vertices is None)
         draw_corners: Whether to draw detected corners
         draw_axis: Whether to draw coordinate axes
+        mesh_vertices: Optional Nx3 array of mesh vertices (if None, uses cube)
+        mesh_faces: Optional list of mesh faces (if None, uses cube)
+        flip_axes: String specifying which axes to flip (e.g., "x", "xy", "xyz")
     
     Returns:
         Tuple (output_frame, success_flag)
@@ -276,7 +447,7 @@ def process_frame(frame, K, dist_coeffs, pattern_size, square_size,
     # where K is the skew-symmetric matrix of the rotation axis
     R, _ = cv2.Rodrigues(rvec)
     
-    # Step 3: Create and project 3D cube at center
+    # Step 3: Create and project 3D object at center
     cols, rows = pattern_size
     
     # Calculate center position
@@ -286,15 +457,35 @@ def process_frame(frame, K, dist_coeffs, pattern_size, square_size,
     center_x = max_x / 2.0
     center_y = max_y / 2.0
     
-    # Create base cube vertices
-    base_cube = create_cube_vertices(square_size, cube_size_squares)
+    # Color: #C878FF in RGB = (200, 120, 255), convert to BGR = (255, 120, 200)
+    object_color = (255, 120, 200)
     
-    # Center cube (offset by half cube size to center it)
-    cube_size = cube_size_squares * square_size
-    center_cube = translate_cube_vertices(base_cube, 
-                                         center_x - cube_size/2, 
-                                         center_y - cube_size/2)
-    output = draw_cube(output, K, R, tvec, center_cube)
+    if mesh_vertices is not None and mesh_faces is not None:
+        # Use provided mesh
+        # Apply axis flips if specified
+        if flip_axes:
+            mesh_vertices = flip_mesh_axes(mesh_vertices, flip_axes)
+        
+        # Normalize and center the mesh
+        cube_size = cube_size_squares * square_size
+        normalized_vertices = normalize_and_center_mesh(mesh_vertices, cube_size)
+        
+        # Translate to center of checkerboard
+        centered_vertices = normalized_vertices.copy()
+        centered_vertices[:, 0] += center_x
+        centered_vertices[:, 1] += center_y
+        
+        # Draw mesh
+        output = draw_mesh(output, K, R, tvec, centered_vertices, mesh_faces, 
+                         color=object_color, draw_edges=True)
+    else:
+        # Use default cube
+        base_cube = create_cube_vertices(square_size, cube_size_squares)
+        cube_size = cube_size_squares * square_size
+        center_cube = translate_cube_vertices(base_cube, 
+                                           center_x - cube_size/2, 
+                                           center_y - cube_size/2)
+        output = draw_cube(output, K, R, tvec, center_cube)
     
     # Optionally draw coordinate axes
     if draw_axis:
@@ -310,7 +501,8 @@ def process_frame(frame, K, dist_coeffs, pattern_size, square_size,
     return output, True
 
 
-def run_webcam(K, dist_coeffs, pattern_size, square_size, camera_id=0):
+def run_webcam(K, dist_coeffs, pattern_size, square_size, camera_id=0,
+               mesh_vertices=None, mesh_faces=None, flip_axes=""):
     """
     Run AR demo with webcam input.
     
@@ -320,6 +512,9 @@ def run_webcam(K, dist_coeffs, pattern_size, square_size, camera_id=0):
         pattern_size: Checkerboard pattern size
         square_size: Square size in mm
         camera_id: Webcam device ID
+        mesh_vertices: Optional mesh vertices (if None, uses cube)
+        mesh_faces: Optional mesh faces (if None, uses cube)
+        flip_axes: String specifying which axes to flip (e.g., "x", "xy", "xyz")
     """
     cap = cv2.VideoCapture(camera_id)
     
@@ -346,7 +541,8 @@ def run_webcam(K, dist_coeffs, pattern_size, square_size, camera_id=0):
         # Process the frame
         output, detected = process_frame(
             frame, K, dist_coeffs, pattern_size, square_size,
-            cube_size_squares=2, draw_corners=draw_corners, draw_axis=draw_axis
+            cube_size_squares=2, draw_corners=draw_corners, draw_axis=draw_axis,
+            mesh_vertices=mesh_vertices, mesh_faces=mesh_faces, flip_axes=flip_axes
         )
         
         # Show instructions
@@ -370,7 +566,8 @@ def run_webcam(K, dist_coeffs, pattern_size, square_size, camera_id=0):
     cv2.destroyAllWindows()
 
 
-def run_image(K, dist_coeffs, pattern_size, square_size, image_path):
+def run_image(K, dist_coeffs, pattern_size, square_size, image_path,
+              mesh_vertices=None, mesh_faces=None, flip_axes="", output_path=None):
     """
     Run AR demo on a single image.
     
@@ -380,6 +577,10 @@ def run_image(K, dist_coeffs, pattern_size, square_size, image_path):
         pattern_size: Checkerboard pattern size
         square_size: Square size in mm
         image_path: Path to input image
+        mesh_vertices: Optional mesh vertices (if None, uses cube)
+        mesh_faces: Optional mesh faces (if None, uses cube)
+        flip_axes: String specifying which axes to flip (e.g., "x", "xy", "xyz")
+        output_path: Optional path for output image (if None, auto-generates from input path)
     """
     if not os.path.exists(image_path):
         print(f"Error: Image file '{image_path}' not found")
@@ -396,7 +597,8 @@ def run_image(K, dist_coeffs, pattern_size, square_size, image_path):
     # Process the image
     output, detected = process_frame(
         img, K, dist_coeffs, pattern_size, square_size,
-        cube_size_squares=2, draw_corners=False, draw_axis=True
+        cube_size_squares=2, draw_corners=False, draw_axis=True,
+        mesh_vertices=mesh_vertices, mesh_faces=mesh_faces, flip_axes=flip_axes
     )
     
     if detected:
@@ -410,8 +612,16 @@ def run_image(K, dist_coeffs, pattern_size, square_size, image_path):
     cv2.waitKey(0)
     cv2.destroyAllWindows()
     
-    # Optionally save output
-    output_path = os.path.splitext(image_path)[0] + '_ar_output.jpg'
+    # Save output
+    if output_path is None:
+        # Auto-generate output path if not specified
+        output_path = os.path.splitext(image_path)[0] + '-output.jpg'
+    else:
+        # Ensure output directory exists
+        output_dir = os.path.dirname(output_path)
+        if output_dir and not os.path.exists(output_dir):
+            os.makedirs(output_dir, exist_ok=True)
+    
     cv2.imwrite(output_path, output)
     print(f"Output saved to: {output_path}")
 
@@ -422,18 +632,22 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # With webcam (camera 0)
+  # With webcam (camera 0) - default cube
   python ar_cube_demo.py --calibration_file camera_calibration.yaml --input 0 --pattern_size 9x6 --square_size 25.0
   
-  # With image file
+  # With image file - default cube
   python ar_cube_demo.py --calibration_file camera_calibration.yaml --input test.jpg --pattern_size 9x6 --square_size 25.0
+  
+  # With custom OBJ file
+  python ar_cube_demo.py --calibration_file camera_calibration.yaml --input test.jpg --pattern_size 9x6 --square_size 25.0 --obj_file model.obj
+  
+  # With OBJ file and axis flipping (for incorrectly oriented models)
+  python ar_cube_demo.py --calibration_file camera_calibration.yaml --input test.jpg --pattern_size 9x6 --square_size 25.0 --obj_file model.obj --flip_axes xy
 
-The cube will appear to "sit" on top of the detected checkerboard.
-Color coding:
-  - Green: Base edges (on checkerboard)
-  - Blue: Top edges
-  - Red: Vertical edges
-  - Axes: X=Red, Y=Green, Z=Blue
+The 3D object will appear to "sit" on top of the detected checkerboard.
+By default, a solid purple cube is rendered. Use --obj_file to load a custom OBJ model.
+Use --flip_axes to correct model orientation (e.g., "x", "xy", "xyz").
+Coordinate axes: X=Red, Y=Green, Z=Blue
         """
     )
     
@@ -467,6 +681,24 @@ Color coding:
         default=2,
         help='Size of cube in squares (default: 2)'
     )
+    parser.add_argument(
+        '--obj_file',
+        type=str,
+        default=None,
+        help='Optional path to OBJ file to render instead of cube'
+    )
+    parser.add_argument(
+        '--flip_axes',
+        type=str,
+        default='',
+        help='Flip OBJ model along specified axes (e.g., "x", "xy", "xyz"). Valid: x, y, z in any combination'
+    )
+    parser.add_argument(
+        '--output',
+        type=str,
+        default=None,
+        help='Output path for processed image (image mode only). If not specified, auto-generates from input filename'
+    )
     
     args = parser.parse_args()
     
@@ -484,18 +716,38 @@ Color coding:
     
     K, dist_coeffs = result
     
+    # Load OBJ file if provided
+    mesh_vertices = None
+    mesh_faces = None
+    if args.obj_file:
+        try:
+            print(f"\nLoading OBJ file: {args.obj_file}")
+            mesh_vertices, mesh_faces = load_obj_file(args.obj_file)
+            print(f"  Loaded {len(mesh_vertices)} vertices, {len(mesh_faces)} faces")
+        except Exception as e:
+            print(f"Error loading OBJ file: {e}")
+            return 1
+    
     print(f"\nPattern size: {pattern_size[0]}x{pattern_size[1]} inner corners")
     print(f"Square size: {args.square_size}mm")
-    print(f"Cube size: {args.cube_size} squares")
+    if mesh_vertices is not None:
+        print(f"Rendering OBJ mesh: {args.obj_file}")
+        if args.flip_axes:
+            print(f"Flipping axes: {args.flip_axes}")
+    else:
+        print(f"Cube size: {args.cube_size} squares")
     
     # Run appropriate mode
     if args.input == '0' or args.input.isdigit():
         # Webcam mode
         camera_id = int(args.input)
-        run_webcam(K, dist_coeffs, pattern_size, args.square_size, camera_id)
+        run_webcam(K, dist_coeffs, pattern_size, args.square_size, camera_id,
+                  mesh_vertices=mesh_vertices, mesh_faces=mesh_faces, flip_axes=args.flip_axes)
     else:
         # Image mode
-        run_image(K, dist_coeffs, pattern_size, args.square_size, args.input)
+        run_image(K, dist_coeffs, pattern_size, args.square_size, args.input,
+                 mesh_vertices=mesh_vertices, mesh_faces=mesh_faces, flip_axes=args.flip_axes,
+                 output_path=args.output)
     
     return 0
 
